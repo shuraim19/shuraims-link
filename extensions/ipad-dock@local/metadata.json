@@ -1,0 +1,7 @@
+{
+  "uuid": "ipad-dock@local",
+  "name": "iPad Always Visible Dock",
+  "description": "Disable dock auto-hide on the left secondary monitor only.",
+  "shell-version": ["46"],
+  "version": 1
+}

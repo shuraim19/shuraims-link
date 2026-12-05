@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+VERSION="0.1.0-alpha"
+DISPLAY="shuraims-link-display.service"
+LAYOUT="shuraims-link-layout.service"
+
+if [[ -t 1 ]]; then
+    BLUE=$'\033[1;36m'
+    GREEN=$'\033[1;32m'
+    RED=$'\033[1;31m'
+    RESET=$'\033[0m'
+else
+    BLUE=""
+    GREEN=""
+    RED=""
+    RESET=""
+fi
+
+banner() {
+    printf '\n%s' "$BLUE"
+    cat <<'LOGO'
+  SHURAIM'S
+  ██╗     ██╗███╗   ██╗██╗  ██╗
+  ██║     ██║████╗  ██║██║ ██╔╝
+  ██║     ██║██╔██╗ ██║█████╔╝
+  ██║     ██║██║╚██╗██║██╔═██╗
+  ███████╗██║██║ ╚████║██║  ██╗
+  ╚══════╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝
+LOGO
+    printf '%s' "$RESET"
+    echo "  Connect. Extend. Interact."
+    echo "  Version $VERSION"
+    echo
+}
+
+help_menu() {
+    banner
+
+    cat <<'HELP'
+Usage:
+  ipad [command]
+
+Commands:
+  start      Start LINK
+  stop       Stop LINK
+  restart    Restart LINK
+  status     Display service status
+  logs       View live service logs
+  doctor     Check system compatibility
+  config FPS QUALITY  Save stream settings (FPS 0 = native; quality 1-100)
+  layout on|off       Toggle optional two-display arrangement
+  autostart on|off    Enable or disable login startup (display only)
+  version    Show software version
+  help       Show this menu
+
+Running ipad without arguments starts LINK.
+HELP
+}
+
+check_installed() {
+    if ! systemctl --user cat "$DISPLAY" "$LAYOUT" \
+        >/dev/null 2>&1; then
+        echo "LINK services are not installed yet."
+        exit 1
+    fi
+}
+
+check_legacy() {
+    for unit in ipad-display.service ipad-layout.service; do
+        state="$(systemctl --user show "$unit" \
+            --property=ActiveState --value 2>/dev/null || true)"
+
+        case "$state" in
+            active|activating|reloading|deactivating)
+                echo "Existing iPad service detected: $unit"
+                echo "LINK will not start a conflicting service."
+                exit 1
+                ;;
+        esac
+    done
+}
+
+start_link() {
+    check_installed
+    check_legacy
+    banner
+    systemctl --user start "$DISPLAY"
+    echo 'LINK display service started; open the receiver on your connected iPad.'
+    echo 'Optional automatic left-side arrangement: ipad layout on'
+}
+
+stop_link() {
+    check_installed
+
+    systemctl --user stop "$LAYOUT" "$DISPLAY"
+
+    echo "LINK stopped."
+}
+
+status_link() {
+    banner
+
+    for unit in "$DISPLAY" "$LAYOUT"; do
+        state="$(systemctl --user is-active "$unit" \
+            2>/dev/null || true)"
+
+        printf '%s: %s\n' "$unit" "$state"
+    done
+}
+
+doctor() {
+    banner
+    echo "SYSTEM DIAGNOSTICS"
+    echo "=================="
+
+    echo "Operating system:"
+    grep PRETTY_NAME /etc/os-release || true
+
+    echo "Session: ${XDG_SESSION_TYPE:-unknown}"
+
+    echo
+    echo "Required commands:"
+
+    for cmd in python3 iproxy idevice_id \
+               gst-inspect-1.0 gnome-shell \
+               gsettings systemctl; do
+
+        if command -v "$cmd" >/dev/null 2>&1; then
+            printf '%s[OK]%s %s\n' \
+                "$GREEN" "$RESET" "$cmd"
+        else
+            printf '%s[MISSING]%s %s\n' \
+                "$RED" "$RESET" "$cmd"
+        fi
+    done
+
+    echo
+    echo "Python dependencies:"
+
+    if /usr/bin/python3 -c \
+        'import dbus, gi; gi.require_version("Gst","1.0"); from gi.repository import Gst' \
+        >/dev/null 2>&1; then
+        echo "[OK] Python display dependencies"
+    else
+        echo "[MISSING] Python display dependencies"
+    fi
+
+    echo
+    echo "GStreamer components:"
+
+    for plugin in pipewiresrc videoconvert \
+                  jpegenc appsink videorate; do
+
+        if gst-inspect-1.0 "$plugin" \
+            >/dev/null 2>&1; then
+            echo "[OK] $plugin"
+        else
+            echo "[MISSING] $plugin"
+        fi
+    done
+
+    echo
+    echo "USB device detection:"
+
+    if devices="$(idevice_id -l 2>/dev/null)"; then
+        count="$(printf '%s\n' "$devices" \
+            | grep -c '[^[:space:]]' || true)"
+
+        echo "Connected iOS devices: $count"
+    else
+        echo "USB detection unavailable."
+    fi
+
+    echo
+    echo "GNOME version:"
+    gnome-shell --version 2>/dev/null || true
+
+    echo
+    echo "Diagnostics completed."
+}
+
+case "${1:-start}" in
+    start)
+        start_link
+        ;;
+    stop)
+        stop_link
+        ;;
+    restart)
+        check_installed
+        check_legacy
+        systemctl --user restart "$DISPLAY"
+        if systemctl --user is-active --quiet "$LAYOUT"; then
+            systemctl --user restart "$LAYOUT"
+        fi
+        ;;
+    config)
+        [[ $# == 3 && "$2" =~ ^(0|[1-9][0-9]?)$ && "$3" =~ ^([1-9][0-9]?|100)$ ]] || { echo 'Usage: ipad config FPS QUALITY'; exit 1; }
+        (( $2 <= 60 )) || { echo 'FPS must be 0-60'; exit 1; }
+        mkdir -p "$HOME/.config/shuraims-link"
+        tmp=$(mktemp "$HOME/.config/shuraims-link/.stream.XXXXXX")
+        printf 'LINK_FPS=%s\nLINK_QUALITY=%s\n' "$2" "$3" > "$tmp"
+        mv -- "$tmp" "$HOME/.config/shuraims-link/stream.conf"
+        echo 'Settings saved. Run ipad restart to apply.'
+        ;;
+    layout)
+        check_installed
+        case "${2:-}" in
+            on) check_legacy; systemctl --user is-active --quiet "$DISPLAY" || { echo 'Start LINK first'; exit 1; }; systemctl --user start "$LAYOUT";;
+            off) systemctl --user stop "$LAYOUT";;
+            *) echo 'Usage: ipad layout on|off'; exit 1;;
+        esac
+        ;;
+    autostart)
+        check_installed
+        case "${2:-}" in
+            on) check_legacy; systemctl --user enable "$DISPLAY";;
+            off) systemctl --user disable "$DISPLAY";;
+            *) echo 'Usage: ipad autostart on|off'; exit 1;;
+        esac
+        ;;
+    status)
+        status_link
+        ;;
+    logs)
+        journalctl --user -f \
+            -u "$DISPLAY" \
+            -u "$LAYOUT"
+        ;;
+    doctor)
+        doctor
+        ;;
+    version|--version|-v)
+        echo "Shuraim's LINK $VERSION"
+        ;;
+    help|--help|-h)
+        help_menu
+        ;;
+    *)
+        echo "Unknown command: $1"
+        echo "Run ipad help for available commands."
+        exit 1
+        ;;
+esac

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -u
+DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+while true; do
+  for unit in ipad-display.service ipad-layout.service; do
+    case "$(systemctl --user show "$unit" -p ActiveState --value 2>/dev/null || true)" in
+      active|activating|reloading|deactivating) echo "LINK: legacy service active; refusing to start"; exit 0;;
+    esac
+  done
+  if devices="$(idevice_id -l)"; then
+    count="$(printf '%s\n' "$devices" | grep -c '[^[:space:]]' || true)"
+    if [[ "$count" == 1 ]]; then
+      /usr/bin/python3 -u "$DIR/ipad-display.py" --fps "${LINK_FPS:-0}" --quality "${LINK_QUALITY:-60}"
+    else
+      echo 'LINK: connect exactly one trusted iOS device and open the receiver.'
+    fi
+  fi
+  sleep 3
+done

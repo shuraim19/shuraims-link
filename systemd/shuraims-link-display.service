@@ -1,0 +1,12 @@
+[Unit]
+Description=Shuraim's LINK - USB Display Engine
+PartOf=graphical-session.target
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/shuraims-link/stream.conf
+ExecStart=%h/.local/share/shuraims-link/host/ipad-auto
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+[Install]
+WantedBy=graphical-session.target

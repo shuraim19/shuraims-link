@@ -1,0 +1,3 @@
+# Security
+
+Alpha software for trusted local USB use. The host can capture a virtual display and inject touch events. Use a trusted iPad, keep the receiver in the foreground, and avoid exposing USB proxy ports to the network. The inherited receiver protocol and pairing/authentication have not undergone an independent security audit; do not claim end-to-end encryption or strong mutual authentication. Legacy iOS and jailbreak environments have known security limitations. Do not publish device identifiers, pairing records, signing keys, passwords, backups, or SDK archives. Report issues privately to the repository maintainer once contact details are published.

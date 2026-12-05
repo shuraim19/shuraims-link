@@ -1,0 +1,6 @@
+Shuraim's LINK — independent Linux adaptation of iPadScreen.
+Upstream: https://github.com/demirfirat/ipadScreen
+Original iPadScreen copyright (c) 2026 George; MIT license retained in LICENSE.
+Maintainer of the Linux adaptation: Shuraim Shaikh.
+The libjpeg-turbo library has separate IJG and BSD-style license notices in ios/vendor/libjpeg-turbo/ and the receiver resources.
+Apple SDKs and signing credentials are not included. This project is not affiliated with Apple or the upstream author.

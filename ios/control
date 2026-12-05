@@ -1,0 +1,10 @@
+Package: com.shuraim.link
+Name: Shuraim's LINK
+Version: 0.1.0~alpha
+Architecture: iphoneos-arm
+Description: Wired extended multitouch display receiver for Linux.
+ Based on the original iPadScreen project by George.
+Maintainer: Shuraim Shaikh
+Author: George and Shuraim Shaikh
+Section: Utilities
+Depends: firmware (>= 6.0)

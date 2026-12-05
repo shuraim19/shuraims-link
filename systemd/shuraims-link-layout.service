@@ -1,0 +1,9 @@
+[Unit]
+Description=Shuraim's LINK - Monitor Arrangement (optional)
+PartOf=graphical-session.target shuraims-link-display.service
+[Service]
+ExecStart=/usr/bin/python3 -u %h/.local/share/shuraims-link/host/ipad-layout.py
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=graphical-session.target
