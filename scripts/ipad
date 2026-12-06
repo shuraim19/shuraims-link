@@ -2,18 +2,23 @@
 
 set -euo pipefail
 
-VERSION="0.1.0-alpha"
-DISPLAY="shuraims-link-display.service"
-LAYOUT="shuraims-link-layout.service"
+VERSION="0.5.1"
+DISPLAY_UNIT="shuraims-link-display.service"
+LAYOUT_UNIT="shuraims-link-layout.service"
+HUB_UNIT="shuraims-link-hub.service"
+CONF_DIR="$HOME/.config/shuraims-link"
+STREAM_CONF="$CONF_DIR/stream.conf"
 
 if [[ -t 1 ]]; then
     BLUE=$'\033[1;36m'
     GREEN=$'\033[1;32m'
+    AMBER=$'\033[1;33m'
     RED=$'\033[1;31m'
     RESET=$'\033[0m'
 else
     BLUE=""
     GREEN=""
+    AMBER=""
     RED=""
     RESET=""
 fi
@@ -30,155 +35,425 @@ banner() {
   ╚══════╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝
 LOGO
     printf '%s' "$RESET"
-    echo "  Connect. Extend. Interact."
+    echo "  Connect. Extend. Interact. — Ultimate Edition"
     echo "  Version $VERSION"
     echo
 }
 
 help_menu() {
     banner
-
     cat <<'HELP'
 Usage:
   ipad [command]
 
-Commands:
-  start      Start LINK
-  stop       Stop LINK
-  restart    Restart LINK
-  status     Display service status
-  logs       View live service logs
-  doctor     Check system compatibility
-  config FPS QUALITY  Save stream settings (FPS 0 = native; quality 1-100)
-  layout on|off       Toggle optional two-display arrangement
-  autostart on|off    Enable or disable login startup (display only)
-  version    Show software version
-  help       Show this menu
+Ecosystem Control:
+  (no args) / start     Start complete ecosystem (Hub + Display + Layout)
+  stop                  Stop all ecosystem services
+  restart               Restart all ecosystem services
+  status                Show all services, USB/Wi-Fi link & stream status
+  doctor                Diagnose dependencies, ports, services & iPad
+  logs [-f|--follow]    Display recent service logs (or follow live)
 
-Running ipad without arguments starts LINK.
+Display Modes & Transports:
+  extend                Activate extended display mode
+  mirror                Activate mirrored display mode
+  hub                   Activate Hub-only mode (stops display, keeps Hub)
+  wireless              Enable authenticated Wi-Fi transport
+  usb                   Activate USB transport
+
+Quality Profiles:
+  retina                Native 2048x1536 Retina Quality profile [default]
+  retina-performance    Native 2048x1536 Retina high-responsiveness profile
+  performance           Activate high-performance profile (1024x768)
+  ultra                 Activate ultra profile (1280x960)
+  balanced              Activate balanced adaptive profile (1024x768)
+  battery               Activate battery-saving profile (1024x768)
+  original              Activate legacy synchronous display profile
+  scale 100|125|150|175|200  Configure Wayland UI scaling (default 125%)
+  config FPS QUALITY    Save custom FPS (0-60) & JPEG quality (1-100)
+
+Other Commands:
+  benchmark [SEC]       Run host display pipeline benchmark
+  benchmark-retina [S]  Compare balanced, full-JPEG Retina, and tile Retina (128/256/512)
+  layout on|off         Toggle automatic two-display arrangement
+  autostart on|off      Enable or disable login startup
+  pin                   Generate Wi-Fi pairing PIN
+  version               Display installed version
+  help                  Display available commands
 HELP
 }
 
+host_dir() {
+    if [[ -f "$HOME/.local/share/shuraims-link/.link-installation" && -d "$HOME/.local/share/shuraims-link/host" ]]; then
+        echo "$HOME/.local/share/shuraims-link/host"
+    elif [[ -d "/usr/share/shuraims-link/host" ]]; then
+        echo "/usr/share/shuraims-link/host"
+    elif [[ -d "$HOME/.local/share/shuraims-link/host" ]]; then
+        echo "$HOME/.local/share/shuraims-link/host"
+    else
+        echo "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/host"
+    fi
+}
+
 check_installed() {
-    if ! systemctl --user cat "$DISPLAY" "$LAYOUT" \
-        >/dev/null 2>&1; then
-        echo "LINK services are not installed yet."
+    if ! systemctl --user cat "$DISPLAY_UNIT" "$LAYOUT_UNIT" "$HUB_UNIT" >/dev/null 2>&1; then
+        echo "LINK systemd user services are not installed."
         exit 1
     fi
 }
 
-check_legacy() {
-    for unit in ipad-display.service ipad-layout.service; do
-        state="$(systemctl --user show "$unit" \
-            --property=ActiveState --value 2>/dev/null || true)"
-
-        case "$state" in
+stop_legacy_if_active() {
+    for unit in ipad-layout.service ipad-display.service; do
+        local st
+        st="$(systemctl --user show "$unit" --property=ActiveState --value 2>/dev/null || true)"
+        case "$st" in
             active|activating|reloading|deactivating)
-                echo "Existing iPad service detected: $unit"
-                echo "LINK will not start a conflicting service."
-                exit 1
+                echo "Stopping conflicting legacy unit: $unit"
+                systemctl --user stop "$unit" 2>/dev/null || true
                 ;;
         esac
     done
 }
 
+read_conf_val() {
+    local key="$1" def="$2"
+    if [[ -f "$STREAM_CONF" ]]; then
+        local v
+        v="$(grep -E "^${key}=" "$STREAM_CONF" | tail -n 1 | cut -d= -f2- || true)"
+        if [[ -n "$v" ]]; then
+            echo "$v"
+            return
+        fi
+    fi
+    echo "$def"
+}
+
+update_stream_conf() {
+    local key="$1" val="$2"
+    mkdir -p "$CONF_DIR"
+    touch "$STREAM_CONF"
+    local tmp
+    tmp=$(mktemp "$CONF_DIR/.stream.XXXXXX")
+    grep -v "^${key}=" "$STREAM_CONF" > "$tmp" || true
+    printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    mv -- "$tmp" "$STREAM_CONF"
+}
+
+configure_gnome_dock() {
+    local ext_src ext_dst="$HOME/.local/share/gnome-shell/extensions/ipad-dock@local"
+    ext_src="$(dirname "$(host_dir)")/extensions/ipad-dock@local"
+    if [[ -d "$ext_src" ]]; then
+        mkdir -p "$ext_dst"
+        install -m 644 "$ext_src/extension.js" "$ext_src/metadata.json" "$ext_dst/"
+    fi
+    if command -v gnome-extensions >/dev/null 2>&1; then
+        gnome-extensions enable ipad-dock@local 2>/dev/null || true
+    fi
+    if command -v gsettings >/dev/null 2>&1; then
+        local d="org.gnome.shell.extensions.dash-to-dock"
+        gsettings set org.gnome.mutter workspaces-only-on-primary true 2>/dev/null || true
+        gsettings set "$d" multi-monitor true 2>/dev/null || true
+        gsettings set "$d" preferred-monitor -1 2>/dev/null || true
+        gsettings set "$d" isolate-monitors true 2>/dev/null || true
+    fi
+}
+
+sync_host_config() {
+    local hd
+    hd="$(host_dir)"
+    if [[ -d "$hd" ]]; then
+        /usr/bin/python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from link_core.config import load_config
+load_config()
+' "$hd" >/dev/null 2>&1 || true
+    fi
+}
+
+persist_display_setting() {
+    local kind="$1" val="$2" hd
+    hd="$(host_dir)"
+    if [[ -d "$hd" ]]; then
+        /usr/bin/python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from link_core.config import load_config, save_config
+kind, val = sys.argv[2], sys.argv[3]
+cfg = load_config()
+d = cfg["display"]
+if kind == "profile":
+    d["profile"] = val
+    d["profile_manual"] = True
+    specs = {
+        "retina": (2048, 1536, 45, 82, 256),
+        "retina-performance": (2048, 1536, 60, 66, 256),
+        "performance": (1024, 768, 60, 56, 0),
+        "ultra": (1280, 960, 45, 74, 0),
+        "balanced": (1024, 768, 45, 60, 0),
+        "battery": (1024, 768, 30, 45, 0),
+        "original": (1024, 768, 0, 60, 0),
+    }
+    if val in specs:
+        d["width"], d["height"], d["fps"], d["quality"], d["tile_size"] = specs[val]
+elif kind == "mode":
+    d["mode"] = val
+elif kind == "scale":
+    d["scale"] = float(val)
+    d["scale_manual"] = True
+save_config(cfg)
+' "$hd" "$kind" "$val" >/dev/null 2>&1 || true
+    fi
+}
+
+check_mutter_scale_cli() {
+    local sc="$1" hd
+    hd="$(host_dir)"
+    /usr/bin/python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from link_hub import HubRouter
+ok, supported, reason = HubRouter.check_mutter_scale_support(float(sys.argv[2]))
+if not ok:
+    print(reason, file=sys.stderr)
+    sys.exit(2)
+' "$hd" "$sc"
+}
+
 start_link() {
     check_installed
-    check_legacy
+    stop_legacy_if_active
+    sync_host_config
     banner
-    systemctl --user start "$DISPLAY"
-    echo 'LINK display service started; open the receiver on your connected iPad.'
-    echo 'Optional automatic left-side arrangement: ipad layout on'
+    local mode
+    mode="$(read_conf_val LINK_MODE extend)"
+    systemctl --user start "$HUB_UNIT" "$DISPLAY_UNIT"
+    if [[ "$mode" == "extend" ]]; then
+        configure_gnome_dock
+        systemctl --user start "$LAYOUT_UNIT"
+    else
+        systemctl --user stop "$LAYOUT_UNIT" 2>/dev/null || true
+    fi
+    echo "LINK Ultimate ecosystem started (mode=$mode, profile=$(read_conf_val LINK_PROFILE retina), scale=$(read_conf_val LINK_SCALE 1.25)x)."
+    echo "Open LINK by Shuraim on your iPad."
 }
 
 stop_link() {
     check_installed
+    systemctl --user stop "$LAYOUT_UNIT" "$DISPLAY_UNIT" "$HUB_UNIT" 2>/dev/null || true
+    stop_legacy_if_active
+    echo "All LINK ecosystem services stopped."
+}
 
-    systemctl --user stop "$LAYOUT" "$DISPLAY"
-
-    echo "LINK stopped."
+restart_link() {
+    check_installed
+    stop_legacy_if_active
+    sync_host_config
+    local mode
+    mode="$(read_conf_val LINK_MODE extend)"
+    systemctl --user restart "$HUB_UNIT" "$DISPLAY_UNIT"
+    if [[ "$mode" == "extend" ]]; then
+        systemctl --user restart "$LAYOUT_UNIT"
+    else
+        systemctl --user stop "$LAYOUT_UNIT" 2>/dev/null || true
+    fi
+    echo "LINK Ultimate ecosystem restarted (mode=$mode, profile=$(read_conf_val LINK_PROFILE retina), scale=$(read_conf_val LINK_SCALE 1.25)x)."
 }
 
 status_link() {
     banner
-
-    for unit in "$DISPLAY" "$LAYOUT"; do
-        state="$(systemctl --user is-active "$unit" \
-            2>/dev/null || true)"
-
-        printf '%s: %s\n' "$unit" "$state"
+    echo "Services:"
+    for unit in "$HUB_UNIT" "$DISPLAY_UNIT" "$LAYOUT_UNIT"; do
+        local state
+        state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+        printf '  %-32s %s\n' "$unit" "$state"
     done
+    for leg in ipad-display.service ipad-layout.service; do
+        if systemctl --user cat "$leg" >/dev/null 2>&1; then
+            local lst
+            lst="$(systemctl --user is-active "$leg" 2>/dev/null || true)"
+            printf '  %-32s %s (legacy)\n' "$leg" "$lst"
+        fi
+    done
+
+    echo
+    echo "Stream Configuration:"
+    echo "  Mode:      $(read_conf_val LINK_MODE extend)"
+    echo "  Profile:   $(read_conf_val LINK_PROFILE retina)"
+    echo "  Scale:     $(read_conf_val LINK_SCALE 1.25)x"
+    echo "  Transport: $([[ "$(read_conf_val LINK_WIFI 0)" == "1" ]] && echo "Authenticated Wi-Fi" || echo "USB")"
+
+    echo
+    echo "Connected iPad:"
+    if devices="$(idevice_id -l 2>/dev/null)"; then
+        local count
+        count="$(printf '%s\n' "$devices" | grep -c '[^[:space:]]' || true)"
+        echo "  USB Devices: $count"
+        if [[ "$count" == 1 ]]; then
+            ideviceinfo 2>/dev/null | grep -E "^(DeviceName|ProductType|ProductVersion|CPUArchitecture):" | sed 's/^/  /' || true
+        fi
+    else
+        echo "  USB detection unavailable"
+    fi
+
+    echo
+    echo "Host Thermals & Throttling:"
+    local pkg_throt="N/A" max_t="N/A"
+    if [[ -r /sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count ]]; then
+        pkg_throt="$(cat /sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count 2>/dev/null || echo N/A)"
+    fi
+    max_t="$(/usr/bin/python3 -c '
+from pathlib import Path
+vals=[]
+for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"):
+    try:
+        v=int(p.read_text().strip())/1000.0
+        if 10.0<v<120.0: vals.append(v)
+    except Exception: pass
+print(f"{max(vals):.1f}C" if vals else "N/A")
+' 2>/dev/null || echo N/A)"
+    echo "  Peak Sensor Temp: $max_t · Historical Package Throttles: $pkg_throt"
+
+    echo
+    echo "Hub Health:"
+    if /usr/bin/python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8767/api/v1/health", timeout=2).read().decode())' 2>/dev/null; then
+        true
+    else
+        echo "  Hub not listening on 127.0.0.1:8767"
+    fi
 }
 
 doctor() {
     banner
     echo "SYSTEM DIAGNOSTICS"
     echo "=================="
-
     echo "Operating system:"
     grep PRETTY_NAME /etc/os-release || true
-
     echo "Session: ${XDG_SESSION_TYPE:-unknown}"
 
     echo
     echo "Required commands:"
-
-    for cmd in python3 iproxy idevice_id \
-               gst-inspect-1.0 gnome-shell \
-               gsettings systemctl; do
-
+    for cmd in python3 iproxy inetcat idevice_id ideviceinfo \
+               gst-inspect-1.0 gnome-shell gsettings systemctl \
+               pactl git ping; do
         if command -v "$cmd" >/dev/null 2>&1; then
-            printf '%s[OK]%s %s\n' \
-                "$GREEN" "$RESET" "$cmd"
+            printf '  %s[OK]%s %s\n' "$GREEN" "$RESET" "$cmd"
         else
-            printf '%s[MISSING]%s %s\n' \
-                "$RED" "$RESET" "$cmd"
+            printf '  %s[MISSING]%s %s\n' "$RED" "$RESET" "$cmd"
         fi
     done
 
     echo
-    echo "Python dependencies:"
-
-    if /usr/bin/python3 -c \
-        'import dbus, gi; gi.require_version("Gst","1.0"); from gi.repository import Gst' \
-        >/dev/null 2>&1; then
-        echo "[OK] Python display dependencies"
+    echo "Python & GStreamer:"
+    if /usr/bin/python3 -c 'import dbus, gi; gi.require_version("Gst","1.0"); from gi.repository import Gst' >/dev/null 2>&1; then
+        echo "  [OK] Python dbus/gi/Gst"
     else
-        echo "[MISSING] Python display dependencies"
+        echo "  [MISSING] Python dbus/gi/Gst"
     fi
-
-    echo
-    echo "GStreamer components:"
-
-    for plugin in pipewiresrc videoconvert \
-                  jpegenc appsink videorate; do
-
-        if gst-inspect-1.0 "$plugin" \
-            >/dev/null 2>&1; then
-            echo "[OK] $plugin"
+    for plugin in pipewiresrc videoconvert videoscale jpegenc appsink videorate; do
+        if gst-inspect-1.0 "$plugin" >/dev/null 2>&1; then
+            echo "  [OK] gst:$plugin"
         else
-            echo "[MISSING] $plugin"
+            echo "  [MISSING] gst:$plugin"
         fi
     done
+
+    echo
+    echo "Legacy conflict check:"
+    local found_legacy=false
+    for leg in ipad-display.service ipad-layout.service; do
+        if systemctl --user cat "$leg" >/dev/null 2>&1; then
+            echo "  ${AMBER}[WARN]${RESET} Legacy systemd unit present: $leg"
+            found_legacy=true
+        fi
+    done
+    if [[ -e "$HOME/.local/bin/ipad" ]]; then
+        local target
+        target="$(basename "$(readlink -f "$HOME/.local/bin/ipad" 2>/dev/null || echo "$HOME/.local/bin/ipad")")"
+        if [[ "$target" != "shuraims-link" && "$target" != "ipad" ]]; then
+            echo "  ${AMBER}[WARN]${RESET} Legacy ~/.local/bin/ipad shadows global PATH"
+            found_legacy=true
+        elif [[ ! -L "$HOME/.local/bin/ipad" ]]; then
+            echo "  ${AMBER}[WARN]${RESET} Non-symlink ~/.local/bin/ipad present"
+            found_legacy=true
+        fi
+    fi
+    if ! $found_legacy; then
+        echo "  [OK] No conflicting legacy services or CLI shadows"
+    fi
 
     echo
     echo "USB device detection:"
-
     if devices="$(idevice_id -l 2>/dev/null)"; then
-        count="$(printf '%s\n' "$devices" \
-            | grep -c '[^[:space:]]' || true)"
-
-        echo "Connected iOS devices: $count"
-    else
-        echo "USB detection unavailable."
+        local count
+        count="$(printf '%s\n' "$devices" | grep -c '[^[:space:]]' || true)"
+        echo "  Connected iOS devices: $count"
+        if [[ "$count" == 1 ]]; then
+            ideviceinfo 2>/dev/null | grep -E "^(DeviceName|ProductType|ProductVersion|CPUArchitecture|BuildVersion):" | sed 's/^/  /' || true
+        fi
     fi
 
     echo
-    echo "GNOME version:"
-    gnome-shell --version 2>/dev/null || true
-
+    echo "Port check (8765-8768, 18766, 18768):"
+    ss -tulnp 2>/dev/null | grep -E ":(8765|8766|8767|8768|18766|18768)\b" | sed 's/^/  /' || echo "  All LINK ports free"
+    echo
+    echo "Thermal / CPU check:"
+    if [[ -r /sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count ]]; then
+        echo "  CPU package_throttle_count: $(cat /sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count)"
+    fi
+    if command -v sensors >/dev/null 2>&1; then
+        sensors 2>/dev/null | grep -E "(TCXP|TC0E|Left side|Right side|Package)" | sed 's/^/  /' || true
+    fi
     echo
     echo "Diagnostics completed."
+}
+
+set_mode_and_apply() {
+    local mode="$1"
+    check_installed
+    stop_legacy_if_active
+    update_stream_conf LINK_MODE "$mode"
+    persist_display_setting mode "$mode"
+    if [[ "$mode" != "extend" ]]; then
+        systemctl --user stop "$LAYOUT_UNIT" 2>/dev/null || true
+    fi
+    systemctl --user start "$HUB_UNIT"
+    systemctl --user restart "$DISPLAY_UNIT"
+    if [[ "$mode" == "extend" ]]; then
+        configure_gnome_dock
+        systemctl --user start "$LAYOUT_UNIT"
+    fi
+    echo "Display mode set to '$mode' and activated."
+}
+
+set_profile_and_apply() {
+    local prof="$1"
+    check_installed
+    update_stream_conf LINK_PROFILE "$prof"
+    persist_display_setting profile "$prof"
+    if systemctl --user is-active --quiet "$DISPLAY_UNIT"; then
+        systemctl --user restart "$DISPLAY_UNIT"
+        echo "Profile set to '$prof' and display restarted."
+    else
+        echo "Profile set to '$prof' (start display with 'ipad start')."
+    fi
+}
+
+set_transport_and_apply() {
+    local wifi="$1"
+    check_installed
+    update_stream_conf LINK_WIFI "$wifi"
+    systemctl --user restart "$HUB_UNIT"
+    if systemctl --user is-active --quiet "$DISPLAY_UNIT"; then
+        systemctl --user restart "$DISPLAY_UNIT"
+    fi
+    if [[ "$wifi" == "1" ]]; then
+        echo "Authenticated wireless transport enabled."
+        hostname -I 2>/dev/null | awk '{print "Host LAN IP(s): " $0}' || true
+        echo "Run 'ipad pin' if pairing a new iPad over Wi-Fi."
+    else
+        echo "USB transport activated."
+    fi
 }
 
 case "${1:-start}" in
@@ -189,35 +464,131 @@ case "${1:-start}" in
         stop_link
         ;;
     restart)
+        restart_link
+        ;;
+    extend)
+        set_mode_and_apply extend
+        ;;
+    mirror)
+        set_mode_and_apply mirror
+        ;;
+    hub)
         check_installed
-        check_legacy
-        systemctl --user restart "$DISPLAY"
-        if systemctl --user is-active --quiet "$LAYOUT"; then
-            systemctl --user restart "$LAYOUT"
+        stop_legacy_if_active
+        systemctl --user stop "$LAYOUT_UNIT" "$DISPLAY_UNIT" 2>/dev/null || true
+        systemctl --user start "$HUB_UNIT"
+        echo "Hub-only mode active (shuraims-link-hub.service running; display stopped)."
+        ;;
+    wireless|wifi)
+        if [[ "${2:-}" == "off" ]]; then
+            set_transport_and_apply 0
+        else
+            set_transport_and_apply 1
         fi
+        ;;
+    usb)
+        set_transport_and_apply 0
+        ;;
+    retina)
+        set_profile_and_apply retina
+        ;;
+    retina-performance)
+        set_profile_and_apply retina-performance
+        ;;
+    performance)
+        set_profile_and_apply performance
+        ;;
+    ultra)
+        set_profile_and_apply ultra
+        ;;
+    balanced)
+        set_profile_and_apply balanced
+        ;;
+    battery)
+        set_profile_and_apply battery
+        ;;
+    original)
+        set_profile_and_apply original
+        ;;
+    scale)
+        check_installed
+        case "${2:-}" in
+            100|1|1.0) sc="1.0"; pct="100%" ;;
+            125|1.25)  sc="1.25"; pct="125%" ;;
+            150|1.5)   sc="1.5"; pct="150%" ;;
+            175|1.75)  sc="1.75"; pct="175%" ;;
+            200|2|2.0) sc="2.0"; pct="200%" ;;
+            *) echo 'Usage: ipad scale 100|125|150|175|200'; exit 1 ;;
+        esac
+        if ! check_mutter_scale_cli "$sc"; then
+            echo "Refusing to silently select another scale." >&2
+            exit 1
+        fi
+        update_stream_conf LINK_SCALE "$sc"
+        persist_display_setting scale "$sc"
+        systemctl --user restart "$LAYOUT_UNIT" 2>/dev/null || true
+        echo "Wayland UI scale set to ${pct} (${sc}x) at native 2048x1536."
+        ;;
+    profile)
+        case "${2:-}" in
+            retina|retina-performance|performance|ultra|balanced|battery|original) set_profile_and_apply "$2" ;;
+            *) echo 'Usage: ipad profile retina|retina-performance|performance|ultra|balanced|battery|original'; exit 1 ;;
+        esac
+        ;;
+    mode)
+        case "${2:-}" in
+            extend|mirror) set_mode_and_apply "$2" ;;
+            *) echo 'Usage: ipad mode extend|mirror'; exit 1 ;;
+        esac
         ;;
     config)
         [[ $# == 3 && "$2" =~ ^(0|[1-9][0-9]?)$ && "$3" =~ ^([1-9][0-9]?|100)$ ]] || { echo 'Usage: ipad config FPS QUALITY'; exit 1; }
         (( $2 <= 60 )) || { echo 'FPS must be 0-60'; exit 1; }
-        mkdir -p "$HOME/.config/shuraims-link"
-        tmp=$(mktemp "$HOME/.config/shuraims-link/.stream.XXXXXX")
-        printf 'LINK_FPS=%s\nLINK_QUALITY=%s\n' "$2" "$3" > "$tmp"
-        mv -- "$tmp" "$HOME/.config/shuraims-link/stream.conf"
+        update_stream_conf LINK_FPS "$2"
+        update_stream_conf LINK_QUALITY "$3"
         echo 'Settings saved. Run ipad restart to apply.'
+        ;;
+    benchmark)
+        secs="${2:-4}"
+        echo "Running ${secs}s display benchmark..."
+        /usr/bin/python3 -u "$(host_dir)/ipad-display.py" --benchmark "$secs" --profile "$(read_conf_val LINK_PROFILE retina)"
+        ;;
+    benchmark-retina)
+        secs="${2:-3}"
+        echo "Running ${secs}s Native Retina comparative benchmarks..."
+        /usr/bin/python3 -u "$(host_dir)/ipad-display.py" --benchmark "$secs" --profile balanced
+        /usr/bin/python3 -u "$(host_dir)/ipad-display.py" --benchmark "$secs" --profile retina --force-codec jpeg
+        for ts in 128 256 512; do
+            /usr/bin/python3 -u "$(host_dir)/ipad-display.py" --benchmark "$secs" --profile retina --tile-size "$ts" --force-codec tile
+        done
+        /usr/bin/python3 -u "$(host_dir)/ipad-display.py" --benchmark "$secs" --profile retina-performance
+        ;;
+    pin)
+        /usr/bin/python3 -c '
+import urllib.request, json
+try:
+    req = urllib.request.Request("http://127.0.0.1:8767/api/v1/pair/challenge",
+        data=json.dumps({"device_id":"0"*32,"client_nonce":"cli"}).encode(),
+        headers={"Content-Type":"application/json"}, method="POST")
+    urllib.request.urlopen(req, timeout=3)
+    print("Pairing PIN generated — check: ipad logs")
+except Exception as e:
+    print("Hub not running or unreachable:", e)
+'
         ;;
     layout)
         check_installed
         case "${2:-}" in
-            on) check_legacy; systemctl --user is-active --quiet "$DISPLAY" || { echo 'Start LINK first'; exit 1; }; systemctl --user start "$LAYOUT";;
-            off) systemctl --user stop "$LAYOUT";;
+            on) stop_legacy_if_active; configure_gnome_dock; systemctl --user start "$LAYOUT_UNIT";;
+            off) systemctl --user stop "$LAYOUT_UNIT";;
             *) echo 'Usage: ipad layout on|off'; exit 1;;
         esac
         ;;
     autostart)
         check_installed
         case "${2:-}" in
-            on) check_legacy; systemctl --user enable "$DISPLAY";;
-            off) systemctl --user disable "$DISPLAY";;
+            on) stop_legacy_if_active; systemctl --user enable "$HUB_UNIT" "$DISPLAY_UNIT";;
+            off) systemctl --user disable "$HUB_UNIT" "$DISPLAY_UNIT" "$LAYOUT_UNIT" 2>/dev/null || true;;
             *) echo 'Usage: ipad autostart on|off'; exit 1;;
         esac
         ;;
@@ -225,9 +596,11 @@ case "${1:-start}" in
         status_link
         ;;
     logs)
-        journalctl --user -f \
-            -u "$DISPLAY" \
-            -u "$LAYOUT"
+        if [[ "${2:-}" == "-f" || "${2:-}" == "--follow" ]]; then
+            journalctl --user -f -u "$HUB_UNIT" -u "$DISPLAY_UNIT" -u "$LAYOUT_UNIT"
+        else
+            journalctl --user -n 80 --no-pager -u "$HUB_UNIT" -u "$DISPLAY_UNIT" -u "$LAYOUT_UNIT"
+        fi
         ;;
     doctor)
         doctor

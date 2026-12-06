@@ -1,8 +1,10 @@
 #import "IPSViewController.h"
 #import "StreamClient.h"
+#import "IPSGLCanvas.h"
 #import "IPSSettingsPanel.h"
 #import "IPSDiscovery.h"
 #import "IPSCrypto.h"
+#import "IPSHubClient.h"
 #import <QuartzCore/QuartzCore.h>
 
 /// Defaults key for an address entered by hand. Absent means "find the Mac
@@ -69,7 +71,8 @@ static NSString * const kDeviceKeyKey = @"IPSDeviceKey";
     StreamClient *_client;      // the active connection (one of the two below)
     StreamClient *_wifiClient;
     StreamClient *_usbClient;
-    CALayer *_screenLayer;
+    IPSGLCanvas *_glCanvas;
+    BOOL _hasFirstFrame;
     CADisplayLink *_displayLink;
 
     // The Mac's mouse cursor, drawn here as its own layer instead of inside
@@ -103,13 +106,27 @@ static NSString * const kDeviceKeyKey = @"IPSDeviceKey";
     // couple of seconds until it echoes the same mode back.
     BOOL _modePending;
     CFAbsoluteTime _lastModeSend;
+    NSString *_requestedDisplayMode;
+
+    // Optional lightweight diagnostics overlay (disabled by default)
+    BOOL _showStatsOverlay;
+    UIView *_overlayView;
+    UILabel *_overlayLabel;
+    NSString *_hostQualityStr;
+    NSString *_hostTxMSStr;
+    NSString *_hostCodecStr;
 }
 
 - (id)initWithPort:(uint16_t)port usbPort:(uint16_t)usbPort {
+    return [self initWithPort:port usbPort:usbPort displayMode:nil];
+}
+
+- (id)initWithPort:(uint16_t)port usbPort:(uint16_t)usbPort displayMode:(NSString *)displayMode {
     self = [super init];
     if (self) {
         _wifiPort = port;
         _usbPort = usbPort;
+        _requestedDisplayMode = [displayMode copy];
 
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         NSString *saved = [defaults stringForKey:kHostKey];
@@ -165,6 +182,14 @@ static NSString * const kDeviceKeyKey = @"IPSDeviceKey";
     _codeAlert.delegate = nil;
     [_codeAlert release];
     [_panel release];
+    [_requestedDisplayMode release];
+    [_overlayView release];
+    [_overlayLabel release];
+    [_hostQualityStr release];
+    [_hostTxMSStr release];
+    [_hostCodecStr release];
+    [_glCanvas teardown];
+    [_glCanvas release];
     [super dealloc];
 }
 
@@ -172,7 +197,8 @@ static NSString * const kDeviceKeyKey = @"IPSDeviceKey";
     IPSNativeTouchView *root = [[IPSNativeTouchView alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     root.touchSink = self;
     root.multipleTouchEnabled = YES;
-    root.backgroundColor = [UIColor blackColor];
+    root.opaque = YES;
+    root.backgroundColor = [UIColor colorWithRed:0.102 green:0.094 blue:0.086 alpha:1.0];
     self.view = root;
     [root release];
 }
@@ -182,21 +208,16 @@ static NSString * const kDeviceKeyKey = @"IPSDeviceKey";
 
     CGRect bounds = self.view.bounds;
 
-    // Picture layer. A bare CALayer instead of UIImageView: no intrinsic
-    // content size or layout invalidation on every frame.
-    _screenLayer = [[CALayer alloc] init];
-    _screenLayer.frame = bounds;
-    _screenLayer.contentsGravity = kCAGravityResizeAspect;
-    _screenLayer.opaque = YES;              // no blending over the window
-    _screenLayer.contentsScale = 1.0;       // the iPad 2 isn't Retina
-    _screenLayer.magnificationFilter = kCAFilterNearest;
-    _screenLayer.minificationFilter = kCAFilterNearest;
-    _screenLayer.backgroundColor = [UIColor blackColor].CGColor;
-    [self.view.layer addSublayer:_screenLayer];
+    // Resident OpenGL ES 2.0 BGRA GPU canvas (zero 12.5MB full-frame texture re-uploads on Retina tiles)
+    _glCanvas = [[IPSGLCanvas alloc] initWithFrame:bounds];
+    _glCanvas.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _glCanvas.userInteractionEnabled = NO;
+    [_glCanvas setupGL];
+    [self.view addSubview:_glCanvas];
 
     _cursorLayer = [[CALayer alloc] init];
     _cursorLayer.anchorPoint = CGPointZero;          // positioned by its top-left corner
-    _cursorLayer.contentsScale = 1.0;
+    _cursorLayer.contentsScale = [[UIScreen mainScreen] scale];
     _cursorLayer.contentsGravity = kCAGravityResize;
     _cursorLayer.hidden = YES;
     _cursorX = _cursorY = -1;                         // no position yet
@@ -204,20 +225,73 @@ static NSString * const kDeviceKeyKey = @"IPSDeviceKey";
 
     _statusLabel = [[UILabel alloc] initWithFrame:bounds];
     _statusLabel.backgroundColor = [UIColor clearColor];
-    _statusLabel.textColor = [UIColor colorWithWhite:0.6 alpha:1.0];
+    _statusLabel.textColor = [UIColor colorWithRed:0.980 green:0.973 blue:0.949 alpha:0.86];
     _statusLabel.textAlignment = UITextAlignmentCenter;
-    _statusLabel.font = [UIFont systemFontOfSize:18];
+    _statusLabel.font = [UIFont fontWithName:@"Baskerville" size:20] ?: [UIFont systemFontOfSize:18];
     _statusLabel.text = _manualHost ? @"Connecting to your Mac…" : @"Looking for your Mac…";
     [self.view addSubview:_statusLabel];
+
+    // Lightweight diagnostics overlay (hidden & disabled by default for zero overhead)
+    _overlayView = [[UIView alloc] initWithFrame:CGRectMake(bounds.size.width - 370, 14, 356, 28)];
+    _overlayView.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    _overlayView.backgroundColor = [UIColor colorWithRed:0.102 green:0.094 blue:0.086 alpha:0.78];
+    _overlayView.layer.cornerRadius = 10.0;
+    _overlayView.layer.borderWidth = 1.0;
+    _overlayView.layer.borderColor = [UIColor colorWithRed:0.722 green:0.545 blue:0.290 alpha:0.55].CGColor;
+    _overlayView.userInteractionEnabled = NO;
+    _overlayView.hidden = YES;
+    _overlayLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 0, 336, 28)];
+    _overlayLabel.backgroundColor = [UIColor clearColor];
+    _overlayLabel.font = [UIFont fontWithName:@"Menlo-Regular" size:10.5] ?: [UIFont systemFontOfSize:10.5];
+    _overlayLabel.textColor = [UIColor colorWithRed:0.980 green:0.973 blue:0.949 alpha:0.96];
+    _overlayLabel.adjustsFontSizeToFitWidth = YES;
+    _overlayLabel.minimumScaleFactor = 0.7;
+    [_overlayView addSubview:_overlayLabel];
+    [self.view addSubview:_overlayView];
 
     // Settings panel that slides in from the right edge.
     _panel = [[IPSSettingsPanel alloc] initWithHost:_manualHost];
     _panel.delegate = self;
     [_panel presentInView:self.view];
     [_panel setUSBSelected:_preferUSB];
+    if (_requestedDisplayMode) [_panel setDisplayModeSelected:_requestedDisplayMode];
 
     if (_manualHost) [self useWiFiHost:_manualHost];
     [_usbClient start];
+
+    if (_requestedDisplayMode.length > 0) {
+        _statusLabel.text = [NSString stringWithFormat:@"Activating %@ Display on MacBook…",
+                             [_requestedDisplayMode isEqualToString:@"mirror"] ? @"Mirrored" : @"Extended"];
+        [[IPSHubClient shared] post:@"/api/v1/display/start"
+                               json:[NSDictionary dictionaryWithObject:_requestedDisplayMode forKey:@"mode"]
+                         completion:^(NSInteger status, NSDictionary *json, NSData *raw, NSError *err) {
+            (void)raw;
+            if (!_hasFirstFrame && (status != 200 || ![[json objectForKey:@"ok"] boolValue])) {
+                NSString *msg = [json objectForKey:@"error"] ?: err.localizedDescription ?: @"Unable to start host display service";
+                _statusLabel.hidden = NO;
+                _statusLabel.text = [NSString stringWithFormat:@"Display error: %@", msg];
+            }
+        }];
+    }
+    [[IPSHubClient shared] get:@"/api/v1/display/status" completion:^(NSInteger status, NSDictionary *json, NSData *raw, NSError *err) {
+        (void)raw; (void)err;
+        if (status == 200 && [json isKindOfClass:[NSDictionary class]]) {
+            NSString *prof = [json objectForKey:@"profile"];
+            if ([prof isKindOfClass:[NSString class]]) [_panel setProfileSelected:prof];
+            NSNumber *sc = [json objectForKey:@"scale"];
+            if ([sc isKindOfClass:[NSNumber class]]) [_panel setScaleSelected:[sc doubleValue]];
+            if (!_requestedDisplayMode) {
+                NSString *m = [json objectForKey:@"mode"];
+                if ([m isKindOfClass:[NSString class]]) [_panel setDisplayModeSelected:m];
+            }
+            NSNumber *wifiOn = [json objectForKey:@"wifi_enabled"];
+            if ([wifiOn isKindOfClass:[NSNumber class]]) {
+                BOOL wantUSB = ![wifiOn boolValue];
+                _preferUSB = wantUSB;
+                [_panel setUSBSelected:wantUSB];
+            }
+        }
+    }];
 
     // Browse even when an address was entered by hand: it's cheap, and the
     // panel can show what was found in case the typed address is wrong.
@@ -307,26 +381,42 @@ static NSString * const kDeviceKeyKey = @"IPSDeviceKey";
     }
 
     uint64_t seq = 0;
-    CGImageRef frame = [_client copyLatestFrame:&seq];
-    if (frame) {
-        if (seq != _displayedSequence) {
+    NSArray *patches = [_client takePendingPatches:&seq];
+    if (patches && patches.count > 0) {
+        BOOL uploaded = NO;
+        BOOL kfBatchCompleted = NO;
+        for (IPSFramePatch *patch in patches) {
+            if (patch.isFullFrame) {
+                [_glCanvas uploadFullBGRX:patch.bgrxData.bytes width:patch.w height:patch.h];
+                uploaded = YES;
+            } else if (_client.frameWidth > 0 && _client.frameHeight > 0 && (patch.isKeyframe || _glCanvas.hasValidBaseFrame)) {
+                if (patch.isKeyframe) {
+                    [_glCanvas configureTextureWidth:_client.frameWidth height:_client.frameHeight];
+                }
+                if (patch.isSolidColor) {
+                    [_glCanvas uploadSolidBGRX:patch.solidBGRX x:patch.x y:patch.y width:patch.w height:patch.h isKeyframe:patch.isKeyframe];
+                    uploaded = YES;
+                    if (patch.isKeyframe) kfBatchCompleted = YES;
+                } else if (patch.bgrxData.length > 0) {
+                    [_glCanvas uploadTileBGRX:patch.bgrxData.bytes x:patch.x y:patch.y width:patch.w height:patch.h isKeyframe:patch.isKeyframe];
+                    uploaded = YES;
+                    if (patch.isKeyframe) kfBatchCompleted = YES;
+                }
+            }
+        }
+        if (kfBatchCompleted) {
+            [_glCanvas markBaseFrameValid];
+        }
+        if (uploaded && _glCanvas.hasValidBaseFrame) {
+            [_glCanvas renderNow];
             _displayedSequence = seq;
-            // Implicit animation off: setting `contents` on a bare layer
-            // starts a 0.25 s crossfade by default. At 40 times a second
-            // that's both blur and wasted GPU work.
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            _screenLayer.contents = (id)frame;
-            [CATransaction commit];
-
             _drawnFrames++;
-
-            if (!_statusLabel.hidden) {
+            if (!_hasFirstFrame) {
+                _hasFirstFrame = YES;
                 _statusLabel.hidden = YES;
                 [self layoutScreenLayer];
             }
         }
-        CGImageRelease(frame);
     }
 
     [self updateStatsIfNeeded];
@@ -364,15 +454,51 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
     return out;
 }
 
+static CGImageRef IPSCreateDefaultCursorCGImage(int *outHotX, int *outHotY, int *outW, int *outH) {
+    CGFloat w = 32.0, h = 32.0;
+    if (outHotX) *outHotX = 4;
+    if (outHotY) *outHotY = 3;
+    if (outW) *outW = 32;
+    if (outH) *outH = 32;
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(w, h), NO, 1.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) {
+        UIGraphicsEndImageContext();
+        return NULL;
+    }
+    CGContextMoveToPoint(ctx, 4.0, 3.0);
+    CGContextAddLineToPoint(ctx, 4.0, 26.0);
+    CGContextAddLineToPoint(ctx, 10.5, 20.5);
+    CGContextAddLineToPoint(ctx, 15.0, 29.0);
+    CGContextAddLineToPoint(ctx, 18.0, 27.5);
+    CGContextAddLineToPoint(ctx, 13.5, 19.0);
+    CGContextAddLineToPoint(ctx, 21.5, 19.0);
+    CGContextClosePath(ctx);
+    CGContextSetRGBFillColor(ctx, 0.10, 0.09, 0.08, 1.0);
+    CGContextSetRGBStrokeColor(ctx, 0.98, 0.97, 0.94, 1.0);
+    CGContextSetLineWidth(ctx, 2.0);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextDrawPath(ctx, kCGPathFillStroke);
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img ? CGImageRetain(img.CGImage) : NULL;
+}
+
 /// "cursor=<x>,<y>", "cursor=off" or "cursorimg=<hx>,<hy>,<w>,<h>,<base64 png>".
-/// Only stores state; `applyCursor` moves the layer once per screen refresh,
-/// so a burst of position messages costs one layer update.
+/// Only stores state; `applyCursor` moves the layer once per screen refresh (60 Hz),
+/// AND triggers immediate GPU layer update on packet arrival for sub-frame hover latency.
 - (void)handleCursorMessage:(NSString *)message {
     const char *c = [message UTF8String];
 
     if (strcmp(c, "cursor=off") == 0) {
         _cursorOverlay = NO;
+        _cursorX = -1;
+        _cursorY = -1;
+        _cursorMoved = YES;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         _cursorLayer.hidden = YES;
+        [CATransaction commit];
         return;
     }
 
@@ -380,7 +506,22 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
     if (sscanf(c, "cursor=%d,%d", &x, &y) == 2) {
         _cursorX = x;
         _cursorY = y;
+        if (!_cursorLayer.contents && x >= 0 && y >= 0) {
+            int hx = 4, hy = 3, cw = 32, ch = 32;
+            CGImageRef fallback = IPSCreateDefaultCursorCGImage(&hx, &hy, &cw, &ch);
+            if (fallback) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                _cursorLayer.contents = (id)fallback;
+                [CATransaction commit];
+                CGImageRelease(fallback);
+                _cursorHotX = hx; _cursorHotY = hy;
+                _cursorPixelsW = cw; _cursorPixelsH = ch;
+            }
+        }
+        _cursorOverlay = YES;
         _cursorMoved = YES;
+        [self applyCursor];
         return;
     }
 
@@ -399,6 +540,7 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
         _cursorPixelsW = w; _cursorPixelsH = h;
         _cursorOverlay = YES;
         _cursorMoved = YES;
+        [self applyCursor];
     }
 }
 
@@ -410,14 +552,14 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
     _cursorMoved = NO;
 
     NSUInteger fw = _client.frameWidth;
-    if (fw == 0 || _screenLayer.contents == nil) return;
+    if (fw == 0 || !_hasFirstFrame) return;
 
     BOOL visible = (_cursorX >= 0 && _cursorY >= 0);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _cursorLayer.hidden = !visible;
     if (visible) {
-        CGRect picture = _screenLayer.frame;
+        CGRect picture = _glCanvas.videoRectInPoints;
         CGFloat scale = picture.size.width / (CGFloat)fw;
         CGFloat px = picture.origin.x + (_cursorX / 10000.0) * picture.size.width;
         CGFloat py = picture.origin.y + (_cursorY / 10000.0) * picture.size.height;
@@ -427,24 +569,10 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
     [CATransaction commit];
 }
 
-/// Places the picture on screen without distorting its aspect ratio.
 - (void)layoutScreenLayer {
-    NSUInteger fw = _client.frameWidth;
-    NSUInteger fh = _client.frameHeight;
-    if (fw == 0 || fh == 0) return;
-
-    CGRect bounds = self.view.bounds;
-    CGFloat scale = MIN(bounds.size.width / (CGFloat)fw,
-                        bounds.size.height / (CGFloat)fh);
-    CGFloat w = (CGFloat)fw * scale;
-    CGFloat h = (CGFloat)fh * scale;
-
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _screenLayer.frame = CGRectMake((bounds.size.width - w) / 2,
-                                    (bounds.size.height - h) / 2, w, h);
-    [CATransaction commit];
-    _cursorMoved = YES;        // the picture moved; so does the cursor
+    _glCanvas.frame = self.view.bounds;
+    [_glCanvas setNeedsLayout];
+    _cursorMoved = YES;
 }
 
 - (void)updateStatsIfNeeded {
@@ -481,7 +609,33 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
                     decodeMS:_client.averageDecodeMS
                         mbps:mbps
                      dropped:_client.framesDropped
-                   frameSize:CGSizeMake(_client.frameWidth, _client.frameHeight)];
+                   frameSize:CGSizeMake(_client.frameWidth, _client.frameHeight)
+                       codec:_hostCodecStr ?: @"JPEG"];
+
+    if (_showStatsOverlay) {
+        _overlayLabel.text = [NSString stringWithFormat:@"%@ | %lux%lu Q%@ | RX %.0f | Draw %.0f FPS | Dec %.0fms | %@ | Drop %lu | TX %@ms",
+                              link,
+                              (unsigned long)_client.frameWidth,
+                              (unsigned long)_client.frameHeight,
+                              _hostQualityStr ?: @"--",
+                              netFPS,
+                              drawFPS,
+                              _client.averageDecodeMS,
+                              _hostCodecStr ?: @"JPEG",
+                              (unsigned long)_client.framesDropped,
+                              _hostTxMSStr ?: @"--"];
+    }
+
+    if (_client && _client.connected) {
+        if (!_glCanvas.hasValidBaseFrame || !_client.hasBaseFrame) {
+            [_client sendControl:@"req_sync"];
+        } else {
+            [_client sendControl:[NSString stringWithFormat:@"ack=%llu,%.1f,%.1f",
+                                  (unsigned long long)_displayedSequence,
+                                  _client.averageDecodeMS,
+                                  drawFPS]];
+        }
+    }
 
     _drawnFrames = 0;
     _lastReceivedCount = received;
@@ -690,11 +844,9 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
     }
     if (!_authBlocked) return;
 
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _screenLayer.contents = nil;                 // no stale picture behind the message
+    [_glCanvas clearToBackground];
+    _hasFirstFrame = NO;
     _cursorLayer.hidden = YES;
-    [CATransaction commit];
     _statusLabel.hidden = NO;
     _statusLabel.text = @"Tap to enter the pairing code shown on your Mac.";
 
@@ -710,18 +862,20 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
 }
 
 - (void)resetRemoteTouches:(NSNotification *)note {
+    StreamClient *active = _usingUSB ? _usbClient : _wifiClient;
     for (int i=0;i<10;i++) {
         if (!_touchSlots[i]) continue;
-        if (_usbClient.connected)
-            [_usbClient sendControl:[NSString stringWithFormat:@"mt=up,%d,0,0",i]];
+        if (active.connected)
+            [active sendControl:[NSString stringWithFormat:@"mt=up,%d,0,0",i]];
         _touchSlots[i]=nil;
     }
 }
 - (void)forwardTouches:(NSSet *)touches phase:(NSString *)phase {
-    if (!_usingUSB || !_usbClient.connected || _panel.isOpen || !_screenLayer.contents) {
+    StreamClient *active = _usingUSB ? _usbClient : _wifiClient;
+    if (!active.connected || _panel.isOpen || !_hasFirstFrame) {
         [self resetRemoteTouches:nil]; return;
     }
-    CGRect r = _screenLayer.frame;
+    CGRect r = _glCanvas.videoRectInPoints;
     if (r.size.width <= 0 || r.size.height <= 0) return;
     BOOL down=[phase isEqualToString:@"down"], up=[phase isEqualToString:@"up"];
     for (UITouch *t in touches) {
@@ -737,7 +891,7 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
         if (slot<0) continue;
         double x=MAX(0.0,MIN(1.0,(p.x-r.origin.x)/r.size.width));
         double y=MAX(0.0,MIN(1.0,(p.y-r.origin.y)/r.size.height));
-        [_usbClient sendControl:[NSString stringWithFormat:@"mt=%@,%d,%d,%d",phase,slot,(int)(x*10000),(int)(y*10000)]];
+        [active sendControl:[NSString stringWithFormat:@"mt=%@,%d,%d,%d",phase,slot,(int)(x*10000),(int)(y*10000)]];
         if (up) _touchSlots[slot]=nil;
     }
 }
@@ -845,6 +999,24 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
         [self handleCursorMessage:message];
         return;
     }
+    if ([message hasPrefix:@"stats="]) {
+        NSArray *p = [[message substringFromIndex:6] componentsSeparatedByString:@","];
+        if (p.count >= 8) {
+            [_hostTxMSStr release];
+            _hostTxMSStr = [[p objectAtIndex:0] copy];
+            [_hostQualityStr release];
+            _hostQualityStr = [[p objectAtIndex:4] copy];
+            if (p.count >= 9) {
+                [_hostCodecStr release];
+                _hostCodecStr = [[p objectAtIndex:8] copy];
+            }
+            NSString *summary = [NSString stringWithFormat:@"Host: %@ms TX · Q=%@ · %@ · %@",
+                                 _hostTxMSStr, _hostQualityStr,
+                                 [p objectAtIndex:7], _hostCodecStr ?: [p objectAtIndex:6]];
+            [_panel updateHostTelemetry:summary];
+        }
+        return;
+    }
     if (![message hasPrefix:@"mode="]) return;
     BOOL usb = [message isEqualToString:@"mode=usb"];
 
@@ -876,12 +1048,127 @@ static NSData *IPSDataFromBase64(const char *s, size_t len) {
     _statusLabel.text = _wifiClient ? @"Reconnecting…" : @"Looking for your Mac…";
 }
 
+- (void)settingsPanelDidSelectProfile:(NSString *)profile {
+    NSString *msg = [NSString stringWithFormat:@"profile=%@", profile];
+    if (_usbClient.connected) [_usbClient sendControl:msg];
+    if (_wifiClient.connected) [_wifiClient sendControl:msg];
+    [[IPSHubClient shared] post:@"/api/v1/display/profile"
+                           json:[NSDictionary dictionaryWithObject:profile forKey:@"profile"]
+                     completion:nil];
+}
+
+- (void)settingsPanelDidSelectDisplayMode:(NSString *)displayMode {
+    [_requestedDisplayMode release];
+    _requestedDisplayMode = [displayMode copy];
+    _statusLabel.hidden = NO;
+    _statusLabel.text = [NSString stringWithFormat:@"Switching MacBook to %@ mode…", displayMode];
+    [[IPSHubClient shared] post:@"/api/v1/display/mode"
+                           json:[NSDictionary dictionaryWithObject:displayMode forKey:@"mode"]
+                     completion:nil];
+}
+
+- (void)settingsPanelDidToggleAdaptive:(BOOL)adaptive {
+    NSString *msg = adaptive ? @"adaptive=1" : @"adaptive=0";
+    if (_usbClient.connected) [_usbClient sendControl:msg];
+    if (_wifiClient.connected) [_wifiClient sendControl:msg];
+}
+
+- (void)settingsPanelDidToggleOverlayStats:(BOOL)enabled {
+    _showStatsOverlay = enabled;
+    _overlayView.hidden = !enabled;
+}
+
+- (void)settingsPanelDidSelectScale:(double)scale {
+    [[IPSHubClient shared] post:@"/api/v1/display/scale"
+                           json:[NSDictionary dictionaryWithObject:[NSNumber numberWithDouble:scale] forKey:@"scale"]
+                     completion:^(NSInteger status, NSDictionary *json, NSData *raw, NSError *err) {
+        (void)raw;
+        if (status == 200 && [[json objectForKey:@"ok"] boolValue]) {
+            [_panel setScaleSelected:scale];
+            NSString *msg = [NSString stringWithFormat:@"scale=%.2f", scale];
+            if (_usbClient.connected) [_usbClient sendControl:msg];
+            if (_wifiClient.connected) [_wifiClient sendControl:msg];
+        } else {
+            NSString *msg = [json objectForKey:@"error"] ?: err.localizedDescription ?: @"Requested scaling is not supported.";
+            [_panel setScaleFeedback:msg isError:YES];
+            UIAlertView *alert = [[[UIAlertView alloc] initWithTitle:@"Scaling Limitation"
+                                                             message:msg
+                                                            delegate:nil
+                                                   cancelButtonTitle:@"OK"
+                                                   otherButtonTitles:nil] autorelease];
+            [alert show];
+            [[IPSHubClient shared] get:@"/api/v1/display/status" completion:^(NSInteger st2, NSDictionary *j2, NSData *r2, NSError *e2) {
+                (void)r2; (void)e2;
+                if (st2 == 200 && [j2 isKindOfClass:[NSDictionary class]]) {
+                    NSNumber *curSc = [j2 objectForKey:@"scale"];
+                    if ([curSc isKindOfClass:[NSNumber class]]) [_panel setScaleSelected:[curSc doubleValue]];
+                }
+            }];
+        }
+    }];
+}
+
+- (void)settingsPanelDidRequestStopDisplay {
+    [self settingsPanelDidRequestLauncher];
+}
+
+- (void)settingsPanelDidRequestLauncher {
+    // Release stream resources immediately even if host/network froze so workspace return never stalls
+    [self resetRemoteTouches:nil];
+    if (_displayLink) {
+        _displayLink.paused = YES;
+        [_displayLink invalidate];
+        _displayLink = nil;
+    }
+    [_usbClient stop];
+    [_wifiClient stop];
+    [_discovery stop];
+    [[IPSHubClient shared] post:@"/api/v1/display/stop" json:[NSDictionary dictionary] completion:nil];
+    if (self.navigationController) {
+        [self.navigationController popViewControllerAnimated:YES];
+    } else {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
+- (void)didMoveToParentViewController:(UIViewController *)parent {
+    [super didMoveToParentViewController:parent];
+    if (!parent) {
+        [self resetRemoteTouches:nil];
+        [[IPSHubClient shared] post:@"/api/v1/display/stop" json:[NSDictionary dictionary] completion:nil];
+        [_displayLink invalidate];
+        _displayLink = nil;
+        [_usbClient stop];
+        [_wifiClient stop];
+        [_discovery stop];
+        [_glCanvas teardown];
+    }
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (self.navigationController) {
+        [self.navigationController setNavigationBarHidden:YES animated:animated];
+    }
+    if (_usbClient && !_usbClient.running) [_usbClient start];
+    if (_displayLink) _displayLink.paused = NO;
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self resetRemoteTouches:nil];
+    if (_displayLink) _displayLink.paused = YES;
+    [_usbClient stop];
+    [_wifiClient stop];
+}
+
 - (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)o {
-    return UIInterfaceOrientationIsLandscape(o);
+    (void)o;
+    return YES;
 }
 
 - (NSUInteger)supportedInterfaceOrientations {
-    return UIInterfaceOrientationMaskLandscape;
+    return UIInterfaceOrientationMaskAll;
 }
 
 - (void)viewDidLayoutSubviews {

@@ -1,8 +1,8 @@
 Package: com.shuraim.link
-Name: Shuraim's LINK
-Version: 0.1.0~alpha
+Name: LINK by Shuraim
+Version: 0.5.1
 Architecture: iphoneos-arm
-Description: Wired extended multitouch display receiver for Linux.
+Description: LINK by Shuraim (Maximum Performance Engine) — Native 2048x1536 Retina streaming with Solid RLE / LZ4 / 4-thread host tile encoding and dual-core ARMv7 NEON + OpenGL ES 2.0 decoding, control deck, system dashboard, dev hub, terminal, trackpad, camera, network lab, calculator & pomodoro for Linux.
  Based on the original iPadScreen project by George.
 Maintainer: Shuraim Shaikh
 Author: George and Shuraim Shaikh

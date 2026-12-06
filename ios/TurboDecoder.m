@@ -169,4 +169,58 @@ static void IPSReleaseBuffer(void *info, const void *data, size_t size) {
     return image;
 }
 
+- (BOOL)decode:(NSData *)jpeg intoMutableData:(NSMutableData *)outBGRX outWidth:(NSUInteger *)outW outHeight:(NSUInteger *)outH {
+    if (!jpeg || jpeg.length == 0 || !outBGRX) return NO;
+    struct jpeg_decompress_struct cinfo;
+    IPSErrorMgr jerr;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = IPSErrorExit;
+    jerr.pub.emit_message = IPSEmitMessage;
+
+    if (setjmp(jerr.jump)) {
+        jpeg_destroy_decompress(&cinfo);
+        return NO;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, (const unsigned char *)[jpeg bytes], (unsigned long)[jpeg length]);
+
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return NO;
+    }
+
+    cinfo.out_color_space = JCS_EXT_BGRX;
+    cinfo.dct_method = JDCT_IFAST;
+    cinfo.do_fancy_upsampling = FALSE;
+
+    jpeg_start_decompress(&cinfo);
+
+    size_t width = cinfo.output_width;
+    size_t height = cinfo.output_height;
+    size_t stride = width * 4;
+    size_t needed = stride * height;
+
+    [outBGRX setLength:needed];
+    uint8_t *base = (uint8_t *)[outBGRX mutableBytes];
+    if (!base) {
+        jpeg_abort_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        return NO;
+    }
+
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW row = base + cinfo.output_scanline * stride;
+        jpeg_read_scanlines(&cinfo, &row, 1);
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+
+    if (outW) *outW = (NSUInteger)width;
+    if (outH) *outH = (NSUInteger)height;
+    return YES;
+}
+
 @end

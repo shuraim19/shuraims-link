@@ -7,13 +7,28 @@ while true; do
       active|activating|reloading|deactivating) echo "LINK: legacy service active; refusing to start"; exit 0;;
     esac
   done
-  if devices="$(idevice_id -l)"; then
+
+  PROFILE="${LINK_PROFILE:-retina}"
+  MODE="${LINK_MODE:-extend}"
+  EXTRA_ARGS=()
+  [[ -n "${LINK_FPS:-}" ]] && EXTRA_ARGS+=(--fps "$LINK_FPS")
+  [[ -n "${LINK_QUALITY:-}" ]] && EXTRA_ARGS+=(--quality "$LINK_QUALITY")
+  [[ -n "${LINK_WIDTH:-}" ]] && EXTRA_ARGS+=(--width "$LINK_WIDTH")
+  [[ -n "${LINK_HEIGHT:-}" ]] && EXTRA_ARGS+=(--height "$LINK_HEIGHT")
+  [[ -n "${LINK_TILE_SIZE:-}" ]] && EXTRA_ARGS+=(--tile-size "$LINK_TILE_SIZE")
+  if [[ "${LINK_WIFI:-0}" == "1" ]]; then
+    /usr/bin/python3 -u "$DIR/ipad-display.py" --profile "$PROFILE" --mode "$MODE" --wifi "${EXTRA_ARGS[@]}"
+    sleep 1
+  elif devices="$(idevice_id -l 2>/dev/null)"; then
     count="$(printf '%s\n' "$devices" | grep -c '[^[:space:]]' || true)"
     if [[ "$count" == 1 ]]; then
-      /usr/bin/python3 -u "$DIR/ipad-display.py" --fps "${LINK_FPS:-0}" --quality "${LINK_QUALITY:-60}"
+      /usr/bin/python3 -u "$DIR/ipad-display.py" --profile "$PROFILE" --mode "$MODE" "${EXTRA_ARGS[@]}"
+      sleep 1
     else
       echo 'LINK: connect exactly one trusted iOS device and open the receiver.'
+      sleep 2
     fi
+  else
+    sleep 2
   fi
-  sleep 3
 done

@@ -1,7 +1,7 @@
 {
   "uuid": "ipad-dock@local",
-  "name": "iPad Always Visible Dock",
-  "description": "Disable dock auto-hide on the left secondary monitor only.",
+  "name": "LINK iPad Dock & Work Area",
+  "description": "Keep Ubuntu dock visible and reserve per-monitor work area struts on Meta-* virtual iPad displays only, without modifying the primary laptop display or global dock settings.",
   "shell-version": ["46"],
-  "version": 1
+  "version": 3
 }

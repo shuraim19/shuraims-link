@@ -1,12 +1,32 @@
-# Build the receiver
+# Build Guide
 
-Requires a compatible Theos installation, ARMv7-capable toolchain, and a legally obtained iPhoneOS 6.1 SDK installed locally in Theos. Do not redistribute Apple SDKs. The vendored ARMv7 libjpeg-turbo archive and its notices are retained; verify their provenance before release.
+## 1. Build the ARMv7 iOS Receiver (`.deb`)
+
+Requires Theos (`~/theos`), an ARMv7-capable LLVM/ld64 toolchain, and a compatible iOS SDK installed locally in `$THEOS/sdks/`.
 
 ```bash
 cd ios
 export THEOS="$HOME/theos"
 make clean
-make package FINALPACKAGE=1
+make -j4 package FINALPACKAGE=1
+cp packages/com.shuraim.link_0.5.1_iphoneos-arm.deb ../dist/shuraims-link-v0.5.1-ios-armv7.deb
 ```
 
-`make package` does not install on an iPad. Inspect the result using `dpkg-deb -I` and `dpkg-deb -c`. The build is intended for legacy rootful jailbreaks; modern rootless devices are not supported or tested. Test the new package separately from the original receiver and do not run both at once.
+Inspect the package:
+```bash
+dpkg-deb -I dist/shuraims-link-v0.5.1-ios-armv7.deb
+dpkg-deb -c dist/shuraims-link-v0.5.1-ios-armv7.deb
+```
+
+Deploy to a jailbroken iPad over USB (`inetcat 22`):
+```bash
+ssh -T -o 'ProxyCommand=inetcat 22' -o HostKeyAlias=ipad-usb root@localhost 'cat > /tmp/shuraims-link.deb' < dist/shuraims-link-v0.5.1-ios-armv7.deb
+ssh -t -o 'ProxyCommand=inetcat 22' -o HostKeyAlias=ipad-usb root@localhost 'dpkg -i /tmp/shuraims-link.deb && su mobile -c uicache'
+```
+
+## 2. Build the Ubuntu Debian Host Package (`.deb`)
+
+```bash
+bash packaging/build-host-deb.sh
+dpkg-deb -I dist/shuraims-link-host_0.5.1_all.deb
+```

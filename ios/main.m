@@ -1,49 +1,54 @@
 #import <UIKit/UIKit.h>
-#import "IPSViewController.h"
+#import "IPSLauncherViewController.h"
+#import "IPSHubClient.h"
+#import "RoyalTheme.h"
 
-/// Port the Mac's server listens on (Wi-Fi).
 static const uint16_t kPort = 8765;
-/// Port we listen on in USB mode; the Mac connects to it through `iproxy`.
 static const uint16_t kUSBPort = 8766;
 
-@interface IPSAppDelegate : NSObject <UIApplicationDelegate, UIAlertViewDelegate>
+@interface IPSAppDelegate : NSObject <UIApplicationDelegate>
 @property (nonatomic, retain) UIWindow *window;
 @end
 
 @implementation IPSAppDelegate {
-    IPSViewController *_vc;
+    UINavigationController *_nav;
 }
 @synthesize window = _window;
 
-- (BOOL)application:(UIApplication *)application
-        didFinishLaunchingWithOptions:(NSDictionary *)options {
-
-    // Keep the screen awake; this device is acting as a display.
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
+    (void)options;
     application.idleTimerDisabled = YES;
     [application setStatusBarHidden:YES withAnimation:UIStatusBarAnimationNone];
 
+    [[IPSHubClient shared] start];
+
     self.window = [[[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]] autorelease];
-    self.window.backgroundColor = [UIColor blackColor];
+    self.window.backgroundColor = [RoyalTheme bgIvory];
 
-    // USB and Wi-Fi are both open; whichever connects gets used. With the
-    // cable attached the Mac connects over USB and Wi-Fi's bandwidth limit
-    // no longer applies. The Mac's Wi-Fi address is found over Bonjour
-    // unless one was entered by hand.
-    _vc = [[IPSViewController alloc] initWithPort:kPort usbPort:kUSBPort];
-    self.window.rootViewController = _vc;
+    IPSLauncherViewController *launcher = [[IPSLauncherViewController alloc] initWithWifiPort:kPort usbPort:kUSBPort];
+    _nav = [[UINavigationController alloc] initWithRootViewController:launcher];
+    [launcher release];
+
+    _nav.navigationBar.barStyle = UIBarStyleDefault;
+    _nav.navigationBar.translucent = NO;
+    _nav.navigationBar.tintColor = [RoyalTheme accentGoldDeep];
+    if ([_nav.navigationBar respondsToSelector:@selector(setBarTintColor:)]) {
+        [_nav.navigationBar performSelector:@selector(setBarTintColor:) withObject:[RoyalTheme bgChampagne]];
+        [_nav.navigationBar setTitleTextAttributes:[NSDictionary dictionaryWithObject:[RoyalTheme textPrimary] forKey:UITextAttributeTextColor]];
+    }
+
+    self.window.rootViewController = _nav;
     [self.window makeKeyAndVisible];
-
     return YES;
 }
 
 - (void)applicationDidBecomeActive:(UIApplication *)application {
-    // idleTimerDisabled resets when the app goes to the background; set it
-    // again every time we come to the foreground.
     application.idleTimerDisabled = YES;
 }
 
 - (void)dealloc {
-    [_vc release];
+    [[IPSHubClient shared] stop];
+    [_nav release];
     [_window release];
     [super dealloc];
 }

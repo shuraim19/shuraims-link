@@ -8,4 +8,5 @@
 /// The Mac's Wi-Fi address is discovered over Bonjour. An address entered
 /// in the settings panel overrides discovery and is remembered.
 - (id)initWithPort:(uint16_t)port usbPort:(uint16_t)usbPort;
+- (id)initWithPort:(uint16_t)port usbPort:(uint16_t)usbPort displayMode:(NSString *)displayMode;
 @end
